@@ -17,6 +17,23 @@ type Pointer = UnnormalizedTypeDefPointer | UnnormalizedTypeDefPointer[];
 type LoadTypedefsOptions = Partial<ToolsLoadTypedefsOptions>;
 type LoadSchemaOptions = Partial<ToolsLoadSchemaOptions>;
 
+/**
+ * Configuration for schema caching from extensions
+ */
+export interface SchemaCacheConfiguration {
+  enabled?: boolean;
+  maxSize?: number;
+}
+
+/**
+ * Statistics for schema cache operations
+ */
+export interface SchemaCacheStats {
+  hits: number;
+  misses: number;
+  entries: number;
+}
+
 export class GraphQLProjectConfig {
   readonly schema: Pointer;
   readonly documents?: UnnormalizedTypeDefPointer | UnnormalizedTypeDefPointer[];
@@ -60,6 +77,22 @@ export class GraphQLProjectConfig {
     }
 
     this._extensionsRegistry = extensionsRegistry;
+
+    // Initialize cache configuration from extensions
+    this._initializeCacheFromExtensions();
+  }
+
+  /**
+   * Initializes cache configuration from extensions.cache if present
+   */
+  private _initializeCacheFromExtensions(): void {
+    const cacheConfig = this.extensions.cache as SchemaCacheConfiguration | undefined;
+    if (cacheConfig) {
+      this._extensionsRegistry.loaders.schema.configureCache({
+        enabled: cacheConfig.enabled ?? false,
+        maxSize: cacheConfig.maxSize ?? 10,
+      });
+    }
   }
 
   hasExtension(name: string): boolean {
@@ -90,6 +123,61 @@ export class GraphQLProjectConfig {
       include: this.include,
       exclude: this.exclude,
     };
+  }
+
+  /**
+   * Gets the current cache statistics for this project's schema loader.
+   */
+  getSchemaCacheStats(): SchemaCacheStats {
+    return this._extensionsRegistry.loaders.schema.getCacheStats();
+  }
+
+  /**
+   * Configures the schema cache for this project.
+   * Options:
+   * - enabled: Enable or disable caching (default: false)
+   * - maxSize: Maximum number of entries in the cache (default: 10)
+   */
+  configureSchemaCache(options: SchemaCacheConfiguration): void {
+    this._extensionsRegistry.loaders.schema.configureCache({
+      enabled: options.enabled ?? false,
+      maxSize: options.maxSize ?? 10,
+    });
+  }
+
+  /**
+   * Clears the schema cache for this project.
+   * If a pointer is provided, only cache entries matching that pointer are cleared.
+   * If a pointer and format are provided, only entries matching both are cleared.
+   */
+  clearSchemaCache(pointer?: Pointer, format?: SchemaOutput): void {
+    if (pointer) {
+      this._extensionsRegistry.loaders.schema.invalidateSchemaCache(pointer, format);
+    } else {
+      this._extensionsRegistry.loaders.schema.clearSchemaCache();
+    }
+  }
+
+  /**
+   * Refreshes the schema by invalidating all cache entries and reloading.
+   * Returns the freshly loaded GraphQLSchema.
+   */
+  async refreshSchema(): Promise<GraphQLSchema> {
+    // Clear all cache entries
+    this._extensionsRegistry.loaders.schema.clearSchemaCache();
+    // Reload the schema
+    return this.getSchema();
+  }
+
+  /**
+   * Refreshes the schema synchronously by invalidating all cache entries and reloading.
+   * Returns the freshly loaded GraphQLSchema.
+   */
+  refreshSchemaSync(): GraphQLSchema {
+    // Clear all cache entries
+    this._extensionsRegistry.loaders.schema.clearSchemaCache();
+    // Reload the schema
+    return this.getSchemaSync();
   }
 
   // Get Schema
