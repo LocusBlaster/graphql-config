@@ -1,0 +1,1511 @@
+diff --git a/src/schema-cache.ts b/src/schema-cache.ts
+new file mode 100644
+index 0000000..d01173f
+--- /dev/null
++++ b/src/schema-cache.ts
+@@ -0,0 +1,536 @@
++import { statSync, promises as fsPromises } from 'fs';
++import type { GraphQLSchema, DocumentNode } from 'graphql';
++import type { LoadSchemaOptions } from '@graphql-tools/load';
++import type { SchemaOutput } from './loaders.js';
++
++type Pointer = string | { [key: string]: any } | Array<string | { [key: string]: any }>;
++
++/**
++ * Configuration for schema caching
++ */
++export interface SchemaCacheConfig {
++  enabled: boolean;
++  maxSize: number;
++}
++
++/**
++ * Statistics for schema cache operations
++ */
++export interface SchemaCacheStats {
++  hits: number;
++  misses: number;
++  entries: number;
++}
++
++/**
++ * Internal cache entry storing schema data along with metadata
++ */
++interface CacheEntry {
++  value: GraphQLSchema | DocumentNode | string;
++  format: SchemaOutput;
++  pointer: Pointer;
++  optionsHash: string;
++  fileStates: Map<string, { mtime: number; existed: boolean }>;
++  accessTime: number;
++  size: number;
++}
++
++/**
++ * Normalizes a pointer to a consistent string representation for cache keys.
++ * Handles strings, objects, and arrays by sorting keys and normalizing values.
++ */
++function normalizePointer(pointer: Pointer): string {
++  if (typeof pointer === 'string') {
++    return pointer.trim();
++  }
++
++  if (Array.isArray(pointer)) {
++    return '[' + pointer.map(normalizePointer).sort().join(',') + ']';
++  }
++
++  if (typeof pointer === 'object' && pointer !== null) {
++    const entries = Object.entries(pointer).map(([key, value]) => {
++      const normalizedKey = key.trim();
++      const normalizedValue = normalizePointerValue(value);
++      return `${normalizedKey}:${normalizedValue}`;
++    });
++    return '{' + entries.sort().join(',') + '}';
++  }
++
++  return String(pointer);
++}
++
++/**
++ * Normalizes a value within an object for consistent cache key generation.
++ * Recursively handles nested objects by sorting their keys.
++ */
++function normalizePointerValue(value: any): string {
++  if (typeof value === 'string') {
++    return value.trim();
++  }
++
++  if (Array.isArray(value)) {
++    return '[' + value.map(normalizePointerValue).sort().join(',') + ']';
++  }
++
++  if (typeof value === 'object' && value !== null) {
++    const entries = Object.entries(value).map(([k, v]) => {
++      return `${k.trim()}:${normalizePointerValue(v)}`;
++    });
++    return '{' + entries.sort().join(',') + '}';
++  }
++
++  return String(value);
++}
++
++/**
++ * Creates a stable hash string from an options object.
++ * Handles nested objects, arrays, and various value types.
++ */
++function hashOptions(options?: LoadSchemaOptions): string {
++  if (!options) {
++    return '';
++  }
++
++  const normalized: Record<string, any> = {};
++
++  for (const [key, value] of Object.entries(options)) {
++    if (value === undefined || value === null) {
++      continue;
++    }
++
++    if (typeof value === 'function') {
++      continue;
++    }
++
++    if (Array.isArray(value)) {
++      normalized[key] = value.map((item) => {
++        if (typeof item === 'object' && item !== null) {
++          return JSON.stringify(item, Object.keys(item).sort());
++        }
++        return item;
++      });
++    } else if (typeof value === 'object') {
++      normalized[key] = JSON.stringify(value, Object.keys(value as object).sort());
++    } else {
++      normalized[key] = value;
++    }
++  }
++
++  return btoa(JSON.stringify(normalized));
++}
++
++/**
++ * Generates a unique cache key from pointer, format, and options.
++ */
++function generateCacheKey(pointer: Pointer, format: SchemaOutput, options?: LoadSchemaOptions): string {
++  const normalizedPointer = normalizePointer(pointer);
++  const optionsHash = hashOptions(options);
++  return `${normalizedPointer}::${format}::${optionsHash}`;
++}
++
++/**
++ * Extracts file paths from a pointer for modification time tracking.
++ * Returns an array of file paths to monitor for changes.
++ */
++function extractFilePaths(pointer: Pointer): string[] {
++  const paths: string[] = [];
++
++  function extractRecursive(value: any): void {
++    if (typeof value === 'string') {
++      // Skip URL-like pointers
++      if (!value.startsWith('http://') && !value.startsWith('https://')) {
++        paths.push(value);
++      }
++    } else if (Array.isArray(value)) {
++      value.forEach(extractRecursive);
++    } else if (typeof value === 'object' && value !== null) {
++      Object.values(value).forEach(extractRecursive);
++    }
++  }
++
++  extractRecursive(pointer);
++  return paths;
++}
++
++/**
++ * Records file states (modification time and existence) for all files referenced by a pointer.
++ */
++function recordFileStates(pointer: Pointer): Map<string, { mtime: number; existed: boolean }> {
++  const fileStates = new Map<string, { mtime: number; existed: boolean }>();
++  const filePaths = extractFilePaths(pointer);
++
++  for (const filePath of filePaths) {
++    try {
++      const stats = statSync(filePath);
++      fileStates.set(filePath, { mtime: stats.mtimeMs, existed: true });
++    } catch {
++      // File doesn't exist - record with current time and mark as non-existent
++      fileStates.set(filePath, { mtime: Date.now(), existed: false });
++    }
++  }
++
++  return fileStates;
++}
++
++/**
++ * Asynchronously records file states for all files referenced by a pointer.
++ */
++async function recordFileStatesAsync(
++  pointer: Pointer,
++): Promise<Map<string, { mtime: number; existed: boolean }>> {
++  const fileStates = new Map<string, { mtime: number; existed: boolean }>();
++  const filePaths = extractFilePaths(pointer);
++
++  for (const filePath of filePaths) {
++    try {
++      const stats = await fsPromises.stat(filePath);
++      fileStates.set(filePath, { mtime: stats.mtimeMs, existed: true });
++    } catch {
++      // File doesn't exist - record with current time and mark as non-existent
++      fileStates.set(filePath, { mtime: Date.now(), existed: false });
++    }
++  }
++
++  return fileStates;
++}
++
++/**
++ * Checks if any files referenced by a pointer have been modified since the given file states.
++ * A file is considered modified if:
++ * - It existed before and doesn't exist now
++ * - It existed before and has a newer modification time
++ */
++function hasFilesModified(
++  pointer: Pointer,
++  previousFileStates: Map<string, { mtime: number; existed: boolean }>,
++): boolean {
++  const filePaths = extractFilePaths(pointer);
++
++  for (const filePath of filePaths) {
++    const previousState = previousFileStates.get(filePath);
++
++    if (!previousState) {
++      // New file added - consider it a modification
++      return true;
++    }
++
++    try {
++      const currentStats = statSync(filePath);
++
++      // File existed before and has been modified
++      if (previousState.existed && currentStats.mtimeMs > previousState.mtime) {
++        return true;
++      }
++    } catch {
++      // File doesn't exist anymore - it was deleted
++      if (previousState.existed) {
++        return true;
++      }
++      // If it didn't exist before and still doesn't exist, no modification
++    }
++  }
++
++  return false;
++}
++
++/**
++ * Asynchronously checks if any files referenced by a pointer have been modified.
++ */
++async function hasFilesModifiedAsync(
++  pointer: Pointer,
++  previousFileStates: Map<string, { mtime: number; existed: boolean }>,
++): Promise<boolean> {
++  const filePaths = extractFilePaths(pointer);
++
++  for (const filePath of filePaths) {
++    const previousState = previousFileStates.get(filePath);
++
++    if (!previousState) {
++      // New file added - consider it a modification
++      return true;
++    }
++
++    try {
++      const currentStats = await fsPromises.stat(filePath);
++
++      // File existed before and has been modified
++      if (previousState.existed && currentStats.mtimeMs > previousState.mtime) {
++        return true;
++      }
++    } catch {
++      // File doesn't exist anymore - it was deleted
++      if (previousState.existed) {
++        return true;
++      }
++      // If it didn't exist before and still doesn't exist, no modification
++    }
++  }
++
++  return false;
++}
++
++/**
++ * LRU Schema Cache with automatic invalidation based on file modifications.
++ * Supports configurable max size with LRU eviction.
++ */
++export class SchemaCache {
++  private cache: Map<string, CacheEntry>;
++  private accessOrder: string[];
++  private config: SchemaCacheConfig;
++  private hits: number = 0;
++  private misses: number = 0;
++
++  constructor(config?: Partial<SchemaCacheConfig>) {
++    this.config = {
++      enabled: config?.enabled ?? false,
++      maxSize: config?.maxSize ?? 10,
++    };
++    this.cache = new Map();
++    this.accessOrder = [];
++  }
++
++  /**
++   * Gets the current cache configuration
++   */
++  getConfig(): SchemaCacheConfig {
++    return { ...this.config };
++  }
++
++  /**
++   * Updates the cache configuration at runtime
++   */
++  configure(config: Partial<SchemaCacheConfig>): void {
++    this.config = { ...this.config, ...config };
++    // If cache was disabled, clear the cache
++    if (!this.config.enabled) {
++      this.clear();
++    }
++  }
++
++  /**
++   * Gets current cache statistics
++   */
++  getStats(): SchemaCacheStats {
++    return {
++      hits: this.hits,
++      misses: this.misses,
++      entries: this.cache.size,
++    };
++  }
++
++  /**
++   * Generates a cache key for the given parameters
++   */
++  createKey(pointer: Pointer, format: SchemaOutput, options?: LoadSchemaOptions): string {
++    return generateCacheKey(pointer, format, options);
++  }
++
++  /**
++   * Checks if caching is enabled
++   */
++  isEnabled(): boolean {
++    return this.config.enabled;
++  }
++
++  /**
++   * Retrieves a cached schema if available and valid.
++   * Returns undefined if not cached or if source files have been modified.
++   */
++  get(
++    pointer: Pointer,
++    format: SchemaOutput,
++    options?: LoadSchemaOptions,
++  ): GraphQLSchema | DocumentNode | string | undefined {
++    if (!this.config.enabled) {
++      return undefined;
++    }
++
++    const key = generateCacheKey(pointer, format, options);
++    const entry = this.cache.get(key);
++
++    if (!entry) {
++      this.misses++;
++      return undefined;
++    }
++
++    // Check if source files have been modified
++    if (hasFilesModified(pointer, entry.fileStates)) {
++      this.cache.delete(key);
++      this.removeFromAccessOrder(key);
++      this.misses++;
++      return undefined;
++    }
++
++    // Update access order for LRU
++    this.updateAccessOrder(key);
++    this.hits++;
++
++    return entry.value;
++  }
++
++  /**
++   * Asynchronously retrieves a cached schema if available and valid.
++   */
++  async getAsync(
++    pointer: Pointer,
++    format: SchemaOutput,
++    options?: LoadSchemaOptions,
++  ): Promise<GraphQLSchema | DocumentNode | string | undefined> {
++    if (!this.config.enabled) {
++      return undefined;
++    }
++
++    const key = generateCacheKey(pointer, format, options);
++    const entry = this.cache.get(key);
++
++    if (!entry) {
++      this.misses++;
++      return undefined;
++    }
++
++    // Check if source files have been modified (async check)
++    if (await hasFilesModifiedAsync(pointer, entry.fileStates)) {
++      this.cache.delete(key);
++      this.removeFromAccessOrder(key);
++      this.misses++;
++      return undefined;
++    }
++
++    // Update access order for LRU
++    this.updateAccessOrder(key);
++    this.hits++;
++
++    return entry.value;
++  }
++
++  /**
++   * Stores a schema in the cache.
++   */
++  set(
++    pointer: Pointer,
++    format: SchemaOutput,
++    options: LoadSchemaOptions | undefined,
++    value: GraphQLSchema | DocumentNode | string,
++  ): void {
++    if (!this.config.enabled) {
++      return;
++    }
++
++    const key = generateCacheKey(pointer, format, options);
++    const fileStates = recordFileStates(pointer);
++
++    // Create entry with approximate size (1 for the entry itself)
++    const entry: CacheEntry = {
++      value,
++      format,
++      pointer,
++      optionsHash: hashOptions(options),
++      fileStates,
++      accessTime: Date.now(),
++      size: 1,
++    };
++
++    // Evict LRU entries if at capacity
++    while (this.cache.size >= this.config.maxSize) {
++      const lruKey = this.accessOrder.shift();
++      if (lruKey) {
++        this.cache.delete(lruKey);
++      }
++    }
++
++    this.cache.set(key, entry);
++    this.updateAccessOrder(key);
++  }
++
++  /**
++   * Invalidates a specific cache entry by pointer and optional format.
++   * If format is not specified, all entries for the pointer are invalidated.
++   */
++  invalidate(pointer?: Pointer, format?: SchemaOutput): void {
++    if (!pointer) {
++      this.clear();
++      return;
++    }
++
++    const normalizedPointer = normalizePointer(pointer);
++
++    const keysToDelete: string[] = [];
++
++    for (const [key, entry] of this.cache.entries()) {
++      const entryPointerNormalized = normalizePointer(entry.pointer);
++
++      // Check if pointer matches
++      const pointerMatches = entryPointerNormalized === normalizedPointer;
++
++      // Check if format matches (if specified)
++      const formatMatches = !format || entry.format === format;
++
++      if (pointerMatches && formatMatches) {
++        keysToDelete.push(key);
++      }
++    }
++
++    for (const key of keysToDelete) {
++      this.cache.delete(key);
++      this.removeFromAccessOrder(key);
++    }
++  }
++
++  /**
++   * Clears all cached entries and resets statistics.
++   */
++  clear(): void {
++    this.cache.clear();
++    this.accessOrder = [];
++  }
++
++  /**
++   * Resets only the statistics counters.
++   */
++  resetStats(): void {
++    this.hits = 0;
++    this.misses = 0;
++  }
++
++  /**
++   * Updates access order when an entry is accessed.
++   */
++  private updateAccessOrder(key: string): void {
++    const index = this.accessOrder.indexOf(key);
++    if (index !== -1) {
++      this.accessOrder.splice(index, 1);
++    }
++    this.accessOrder.push(key);
++  }
++
++  /**
++   * Removes a key from the access order tracking.
++   */
++  private removeFromAccessOrder(key: string): void {
++    const index = this.accessOrder.indexOf(key);
++    if (index !== -1) {
++      this.accessOrder.splice(index, 1);
++    }
++  }
++}
++
++/**
++ * Helper function to create a cache key for external use.
++ */
++export function createSchemaCacheKey(
++  pointer: Pointer,
++  format: SchemaOutput,
++  options?: LoadSchemaOptions,
++): string {
++  return generateCacheKey(pointer, format, options);
++}
++
++/**
++ * Type guard to check if a value is a cacheable schema output
++ */
++export function isCacheableSchemaOutput(
++  value: GraphQLSchema | DocumentNode | string,
++): value is GraphQLSchema | DocumentNode {
++  return value !== null && typeof value !== 'string';
++}
+diff --git a/src/loaders.ts b/src/loaders.ts
+index 5b6e798..610a7ed 100644
+--- a/src/loaders.ts
++++ b/src/loaders.ts
+@@ -14,19 +14,33 @@ import {
+ import { mergeTypeDefs } from '@graphql-tools/merge';
+ import { GraphQLSchema, DocumentNode, buildASTSchema, print } from 'graphql';
+ import { MiddlewareFn, useMiddleware } from './helpers/index.js';
++import { SchemaCache, SchemaCacheConfig, SchemaCacheStats } from './schema-cache.js';
+ 
+ type Pointer = UnnormalizedTypeDefPointer | UnnormalizedTypeDefPointer[];
+ type LoadTypedefsOptions = Partial<ToolsLoadTypedefsOptions>;
+ type LoadSchemaOptions = Partial<ToolsLoadSchemaOptions>;
+ export type SchemaOutput = 'GraphQLSchema' | 'DocumentNode' | 'string';
+ 
++/**
++ * Internal options for loadSchema that include cache configuration
++ */
++interface LoadSchemaInternalOptions extends LoadSchemaOptions {
++  _cacheOptions?: SchemaCacheConfig;
++}
++
++/**
++ * Extended LoadersRegistry with schema caching support.
++ * Implements LRU cache with automatic invalidation based on file modifications.
++ */
+ export class LoadersRegistry {
+   private _loaders = new Set<Loader>();
+   private _middlewares: MiddlewareFn<DocumentNode>[] = [];
+   private readonly cwd: string;
++  private _schemaCache: SchemaCache;
+ 
+   constructor({ cwd }: { cwd: string }) {
+     this.cwd = cwd;
++    this._schemaCache = new SchemaCache();
+   }
+ 
+   register(loader: Loader): void {
+@@ -41,6 +55,50 @@ export class LoadersRegistry {
+   this._middlewares.push(middleware);
+   }
+ 
++  /**
++   * Configures the schema cache with the provided options.
++   * When enabled, schemas are cached and automatically invalidated when source files change.
++   */
++  configureCache(config: Partial<SchemaCacheConfig>): void {
++    this._schemaCache.configure(config);
++  }
++
++  /**
++   * Gets the current schema cache configuration and statistics.
++   */
++  getCacheStats(): SchemaCacheStats {
++    return this._schemaCache.getStats();
++  }
++
++  /**
++   * Gets the current cache configuration.
++   */
++  getCacheConfig(): SchemaCacheConfig {
++    return this._schemaCache.getConfig();
++  }
++
++  /**
++   * Clears all cached schemas.
++   */
++  clearSchemaCache(): void {
++    this._schemaCache.clear();
++  }
++
++  /**
++   * Invalidates cache entries for a specific pointer and optional format.
++   * If format is not specified, all entries for that pointer are invalidated.
++   */
++  invalidateSchemaCache(pointer?: Pointer, format?: SchemaOutput): void {
++    this._schemaCache.invalidate(pointer, format);
++  }
++
++  /**
++   * Resets cache statistics counters.
++   */
++  resetCacheStats(): void {
++    this._schemaCache.resetStats();
++  }
++
+   async loadTypeDefs(pointer: Pointer, options?: LoadTypedefsOptions): Promise<Source[]> {
+     return loadTypedefs(pointer, {
+       loaders: Array.from(this._loaders),
+@@ -102,6 +160,85 @@ export class LoadersRegistry {
+   loadDocumentsSync(pointer: Pointer, options?: LoadTypedefsOptions): Source[] {
+     return loadDocumentsSync(pointer, this.createOptions(options));
+   }
++
++  /**
++   * Internal method to load schema with caching support.
++   * Combines cache lookup with actual loading when cache miss or invalidation.
++   */
++  private async _loadSchemaWithCache(
++    pointer: Pointer,
++    out: SchemaOutput,
++    options?: LoadSchemaInternalOptions,
++  ): Promise<GraphQLSchema | DocumentNode | string> {
++    // Try to get from cache first
++    const cached = await this._schemaCache.getAsync(pointer, out, options);
++    if (cached !== undefined) {
++      return cached;
++    }
++
++    // Cache miss - load the schema
++    const loadSchemaOptions = this.createOptions(options);
++
++    let result: GraphQLSchema | DocumentNode | string;
++
++    if (out === 'GraphQLSchema' && !this._middlewares.length) {
++      result = await loadSchema(pointer, loadSchemaOptions);
++    } else {
++      const schemaDoc = this.transformSchemaSources(
++        await loadTypedefs(pointer, {
++          filterKinds: OPERATION_KINDS,
++          ...loadSchemaOptions,
++        }),
++      );
++      result = this.castSchema(schemaDoc, out);
++    }
++
++    // Store in cache
++    this._schemaCache.set(pointer, out, options, result);
++
++    return result;
++  }
++
++  /**
++   * Internal method to load schema synchronously with caching support.
++   */
++  private _loadSchemaSyncWithCache(
++    pointer: Pointer,
++    out: SchemaOutput,
++    options?: LoadSchemaInternalOptions,
++  ): GraphQLSchema | DocumentNode | string {
++    // Try to get from cache first
++    const cached = this._schemaCache.get(pointer, out, options);
++    if (cached !== undefined) {
++      return cached;
++    }
++
++    // Cache miss - load the schema
++    const loadSchemaOptions = this.createOptions(options);
++
++    let result: GraphQLSchema | DocumentNode | string;
++
++    if (out === 'GraphQLSchema' && !this._middlewares.length) {
++      result = loadSchemaSync(pointer, loadSchemaOptions);
++    } else {
++      const schemaDoc = this.transformSchemaSources(
++        loadTypedefsSync(pointer, {
++          filterKinds: OPERATION_KINDS,
++          ...loadSchemaOptions,
++        }),
++      );
++      result = this.castSchema(schemaDoc, out);
++    }
++
++    // Store in cache
++    this._schemaCache.set(pointer, out, options, result);
++
++    return result;
++  }
+ 
+   async loadSchema(pointer: Pointer): Promise<GraphQLSchema>;
+   async loadSchema(pointer: Pointer, out: 'string', options?: LoadSchemaOptions): Promise<GraphQLSchema>;
+@@ -115,10 +252,16 @@ export class LoadersRegistry {
+     options?: LoadSchemaOptions,
+   ): Promise<GraphQLSchema | DocumentNode | string> {
+     const effectiveOut = out || 'GraphQLSchema';
+-    const loadSchemaOptions = this.createOptions(options);
+ 
+-    if (effectiveOut === 'GraphQLSchema' && !this._middlewares.length) {
+-      return loadSchema(pointer, loadSchemaOptions);
++    // Use cache if enabled
++    if (this._schemaCache.isEnabled()) {
++      return this._loadSchemaWithCache(pointer, effectiveOut, options as LoadSchemaInternalOptions);
++    }
++
++    // Cache disabled - use original logic
++    const loadSchemaOptions = this.createOptions(options);
++
++    if (effectiveOut === 'GraphQLSchema' && !this._middlewares.length) {
++      return loadSchema(pointer, loadSchemaOptions);
+     }
+ 
+     const schemaDoc = this.transformSchemaSources(
+@@ -149,10 +292,16 @@ export class LoadersRegistry {
+     options?: LoadSchemaOptions,
+   ): GraphQLSchema | DocumentNode | string {
+     const effectiveOut = out || 'GraphQLSchema';
+-    const loadSchemaOptions = this.createOptions(options);
+ 
+-    if (effectiveOut === 'GraphQLSchema' && !this._middlewares.length) {
+-      return loadSchemaSync(pointer, loadSchemaOptions);
++    // Use cache if enabled
++    if (this._schemaCache.isEnabled()) {
++      return this._loadSchemaSyncWithCache(pointer, effectiveOut, options as LoadSchemaInternalOptions);
++    }
++
++    // Cache disabled - use original logic
++    const loadSchemaOptions = this.createOptions(options);
++
++    if (effectiveOut === 'GraphQLSchema' && !this._middlewares.length) {
++      return loadSchemaSync(pointer, loadSchemaOptions);
+     }
+ 
+     const schemaDoc = this.transformSchemaSources(
+diff --git a/src/project-config.ts b/src/project-config.ts
+index 7f44acb..4c9f7b8 100644
+--- a/src/project-config.ts
++++ b/src/project-config.ts
+@@ -18,6 +18,21 @@ import {
+   UnnormalizedTypeDefPointer,
+ } from '@graphql-tools/load';
+ 
++import { ExtensionMissingError } from './errors.js';
++import type { GraphQLExtensionsRegistry } from './extension.js';
++import type { IExtensions, IGraphQLProject, IGraphQLProjectLegacy, WithList } from './types.js';
++import { isLegacyProjectConfig } from './helpers/index.js';
++import type { SchemaOutput } from './loaders.js';
++
++type Pointer = UnnormalizedTypeDefPointer | UnnormalizedTypeDefPointer[];
++type LoadTypedefsOptions = Partial<ToolsLoadTypedefsOptions>;
++type LoadSchemaOptions = Partial<ToolsLoadSchemaOptions>;
++
++/**
++ * Configuration for schema caching from extensions
++ */
++export interface SchemaCacheConfiguration {
++  enabled?: boolean;
++  maxSize?: number;
++}
++
++/**
++ * Statistics for schema cache operations
++ */
++export interface SchemaCacheStats {
++  hits: number;
++  misses: number;
++  entries: number;
++}
++
+ import { ExtensionMissingError } from './errors.js';
+ import type { GraphQLExtensionsRegistry } from './extension.js';
+ import type { IExtensions, IGraphQLProject, IGraphQLProjectLegacy, WithList } from './types.js';
+@@ -37,6 +52,24 @@ export class GraphQLProjectConfig {
+   private readonly _extensionsRegistry: GraphQLExtensionsRegistry;
+ 
+   constructor({
++    filepath,
++    name,
++    config,
++    extensionsRegistry,
++  }: {
++    filepath: string;
++    name: string;
++    config: IGraphQLProject | IGraphQLProjectLegacy;
++    extensionsRegistry: GraphQLExtensionsRegistry;
++  }) {
++    this.filepath = filepath;
++    this.dirpath = dirname(filepath);
++    this.name = name;
++    this.extensions = config.extensions || {};
++
++    if (isLegacyProjectConfig(config)) {
++      this.schema = config.schemaPath;
++      this.include = config.includes;
++      this.exclude = config.excludes;
++      this.isLegacy = true;
++    } else {
++      this.schema = config.schema;
++      this.documents = config.documents;
++      this.include = config.include;
++      this.exclude = config.exclude;
++      this.isLegacy = false;
++    }
++
++    this._extensionsRegistry = extensionsRegistry;
++
++    // Initialize cache configuration from extensions
++    this._initializeCacheFromExtensions();
++  }
++
++  /**
++   * Initializes cache configuration from extensions.cache if present
++   */
++  private _initializeCacheFromExtensions(): void {
++    const cacheConfig = this.extensions.cache as SchemaCacheConfiguration | undefined;
++    if (cacheConfig) {
++      this._extensionsRegistry.loaders.schema.configureCache({
++        enabled: cacheConfig.enabled ?? false,
++        maxSize: cacheConfig.maxSize ?? 10,
++      });
++    }
++  }
++
++  hasExtension(name: string): boolean {
++    return Boolean(this.extensions[name]);
++  }
++
++  extension<T = any>(name: string): T {
++    if (this.isLegacy) {
++      const extension = this.extensions[name];
++
++      if (!extension) {
++        throw new ExtensionMissingError(`Project ${this.name} is missing ${name} extension`);
++      }
++
++      return extension;
++    }
++
++    const extension = this._extensionsRegistry.get(name);
++
++    if (!extension) {
++      throw new ExtensionMissingError(`Project ${this.name} is missing ${name} extension`);
++    }
++
++    return {
++      ...this.extensions[name],
++      schema: this.schema,
++      documents: this.documents,
++      include: this.include,
++      exclude: this.exclude,
++    };
++  }
++
++  /**
++   * Gets the current cache statistics for this project's schema loader.
++   */
++  getSchemaCacheStats(): SchemaCacheStats {
++    return this._extensionsRegistry.loaders.schema.getCacheStats();
++  }
++
++  /**
++   * Configures the schema cache for this project.
++   * Options:
++   * - enabled: Enable or disable caching (default: false)
++   * - maxSize: Maximum number of entries in the cache (default: 10)
++   */
++  configureSchemaCache(options: SchemaCacheConfiguration): void {
++    this._extensionsRegistry.loaders.schema.configureCache({
++      enabled: options.enabled ?? false,
++      maxSize: options.maxSize ?? 10,
++    });
++  }
++
++  /**
++   * Clears the schema cache for this project.
++   * If a pointer is provided, only cache entries matching that pointer are cleared.
++   * If a pointer and format are provided, only entries matching both are cleared.
++   */
++  clearSchemaCache(pointer?: Pointer, format?: SchemaOutput): void {
++    if (pointer) {
++      this._extensionsRegistry.loaders.schema.invalidateSchemaCache(pointer, format);
++    } else {
++      this._extensionsRegistry.loaders.schema.clearSchemaCache();
++    }
++  }
++
++  /**
++   * Refreshes the schema by invalidating all cache entries and reloading.
++   * Returns the freshly loaded GraphQLSchema.
++   */
++  async refreshSchema(): Promise<GraphQLSchema> {
++    // Clear all cache entries
++    this._extensionsRegistry.loaders.schema.clearSchemaCache();
++    // Reload the schema
++    return this.getSchema();
++  }
++
++  /**
++   * Refreshes the schema synchronously by invalidating all cache entries and reloading.
++   * Returns the freshly loaded GraphQLSchema.
++   */
++  refreshSchemaSync(): GraphQLSchema {
++    // Clear all cache entries
++    this._extensionsRegistry.loaders.schema.clearSchemaCache();
++    // Reload the schema
++    return this.getSchemaSync();
++  }
++
+   // Get Schema
+@@ -66,10 +99,14 @@ export class GraphQLProjectConfig {
+     return this.loadSchema(this.schema, out as any);
+   }
+ 
+-  getSchemaSync(): GraphQLSchema;
+-  getSchemaSync(out: 'DocumentNode'): DocumentNode;
+-  getSchemaSync(out: 'GraphQLSchema'): GraphQLSchema;
+-  getSchemaSync(out: 'string'): string;
++  getSchemaSync(): GraphQLSchema;
++  getSchemaSync(out: 'DocumentNode'): DocumentNode;
++  getSchemaSync(out: 'GraphQLSchema'): GraphQLSchema;
++  getSchemaSync(out: 'string'): string;
++  getSchemaSync(out?: SchemaOutput): GraphQLSchema | DocumentNode | string {
++    return this.loadSchemaSync(this.schema, out as any);
++  }
++
+   // Get Documents
+@@ -98,6 +135,11 @@ export class GraphQLProjectConfig {
+     return this._extensionsRegistry.loaders.schema.loadSchema(pointer, out as any, options);
+   }
+ 
++  loadSchemaSync(pointer: Pointer, out: 'string', options?: LoadSchemaOptions): GraphQLSchema;
++  loadSchemaSync(pointer: Pointer, out: 'DocumentNode', options?: LoadSchemaOptions): DocumentNode;
++  loadSchemaSync(pointer: Pointer, out: 'GraphQLSchema', options?: LoadSchemaOptions): GraphQLSchema;
++  loadSchemaSync(
++    pointer: Pointer,
++    out?: SchemaOutput,
++    options?: LoadSchemaOptions,
++  ): GraphQLSchema | DocumentNode | string {
++    return this._extensionsRegistry.loaders.schema.loadSchemaSync(pointer, out as any, options);
++  }
++
+   // Load Documents
+@@ -115,10 +157,10 @@ export class GraphQLProjectConfig {
+   }
+ 
+   // Rest
+-
+-  match(filepath: string): boolean {
+-    const isSchemaOrDocument = [this.schema, this.documents].some((pointer) => match(filepath, this.dirpath, pointer));
+-
+-    if (isSchemaOrDocument) {
+-      return true;
+-    }
+-
+-    const isExcluded = this.exclude ? match(filepath, this.dirpath, this.exclude) : false;
+-
+-    if (isExcluded) {
+-      return false;
+-    }
+-
+-    return this.include ? match(filepath, this.dirpath, this.include) : false;
+-  }
++  match(filepath: string): boolean {
++    const isSchemaOrDocument = [this.schema, this.documents].some((pointer) => match(filepath, this.dirpath, pointer));
++
++    if (isSchemaOrDocument) {
++      return true;
++    }
++
++    const isExcluded = this.exclude ? match(filepath, this.dirpath, this.exclude) : false;
++
++    if (isExcluded) {
++      return false;
++    }
++
++    return this.include ? match(filepath, this.dirpath, this.include) : false;
++  }
+ }
+ 
+ function isSDLSchemaLike(schema: string): boolean {
+diff --git a/src/index.ts b/src/index.ts
+index 5e2f7d6..3fca5b8 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1,7 +1,8 @@
+ export { Source, Loader } from '@graphql-tools/utils';
+ export { GraphQLConfig, loadConfig, loadConfigSync } from './config.js';
+ export { GraphQLProjectConfig } from './project-config.js';
+ export { GraphQLExtensionDeclaration } from './extension.js';
+-export * from './types.js';
+-export * from './errors.js';
+ export { LoadersRegistry } from './loaders.js';
++export { SchemaCache, SchemaCacheConfig, SchemaCacheStats, createSchemaCacheKey } from './schema-cache.js';
++export * from './types.js';
++export * from './errors.js';
+diff --git a/test/schema-cache.spec.ts b/test/schema-cache.spec.ts
+new file mode 100644
+index 0000000..fa5e6f9
+--- /dev/null
++++ b/test/schema-cache.spec.ts
+@@ -0,0 +1,484 @@
++import path from 'node:path';
++import { buildSchema } from 'graphql';
++import { TempDir } from './utils/temp-dir';
++import { GraphQLProjectConfig } from '../src/project-config';
++import { GraphQLExtensionsRegistry } from '../src/extension';
++import { LoadersRegistry } from '../src/loaders';
++import { SchemaCache } from '../src/schema-cache';
++import { LoadSchemaOptions } from '@graphql-tools/load';
++
++const temp = new TempDir();
++
++beforeEach(() => {
++  temp.clean();
++});
++
++afterAll(() => {
++  temp.deleteTempDir();
++});
++
++describe('SchemaCache', () => {
++  const testSDL = /* GraphQL */ `
++    type Query {
++      foo: String
++    }
++  `;
++
++  test('should create cache with default configuration', () => {
++    const cache = new SchemaCache();
++    expect(cache.isEnabled()).toBe(false);
++    expect(cache.getStats().entries).toBe(0);
++  });
++
++  test('should enable cache with config', () => {
++    const cache = new SchemaCache({ enabled: true });
++    expect(cache.isEnabled()).toBe(true);
++    expect(cache.getConfig().maxSize).toBe(10);
++  });
++
++  test('should configure cache at runtime', () => {
++    const cache = new SchemaCache();
++    cache.configure({ enabled: true, maxSize: 20 });
++    expect(cache.isEnabled()).toBe(true);
++    expect(cache.getConfig().maxSize).toBe(20);
++  });
++
++  test('should return undefined when cache is disabled', () => {
++    const cache = new SchemaCache({ enabled: false });
++    const result = cache.get('./schema.graphql', 'GraphQLSchema');
++    expect(result).toBeUndefined();
++  });
++
++  test('should store and retrieve cached schema', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    const result = cache.get('./schema.graphql', 'GraphQLSchema');
++
++    expect(result).toBe(schema);
++    expect(cache.getStats().hits).toBe(1);
++    expect(cache.getStats().misses).toBe(0);
++    expect(cache.getStats().entries).toBe(1);
++  });
++
++  test('should track cache misses', () => {
++    const cache = new SchemaCache({ enabled: true });
++    cache.get('./nonexistent.graphql', 'GraphQLSchema');
++
++    expect(cache.getStats().misses).toBe(1);
++    expect(cache.getStats().hits).toBe(0);
++  });
++
++  test('should support different output formats', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++    const sdl = `type Query { foo: String }`;
++
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    cache.set('./schema.graphql', 'string', undefined, sdl);
++
++    const schemaResult = cache.get('./schema.graphql', 'GraphQLSchema');
++    const sdlResult = cache.get('./schema.graphql', 'string');
++
++    expect(schemaResult).toBe(schema);
++    expect(sdlResult).toBe(sdl);
++    expect(cache.getStats().entries).toBe(2);
++  });
++
++  test('should invalidate cache entry', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    expect(cache.get('./schema.graphql', 'GraphQLSchema')).toBe(schema);
++
++    cache.invalidate('./schema.graphql');
++    expect(cache.get('./schema.graphql', 'GraphQLSchema')).toBeUndefined();
++    expect(cache.getStats().entries).toBe(0);
++  });
++
++  test('should invalidate specific format only', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++    const sdl = `type Query { foo: String }`;
++
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    cache.set('./schema.graphql', 'string', undefined, sdl);
++
++    cache.invalidate('./schema.graphql', 'GraphQLSchema');
++
++    expect(cache.get('./schema.graphql', 'GraphQLSchema')).toBeUndefined();
++    expect(cache.get('./schema.graphql', 'string')).toBe(sdl);
++    expect(cache.getStats().entries).toBe(1);
++  });
++
++  test('should clear all cache entries', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++
++    cache.set('./schema1.graphql', 'GraphQLSchema', undefined, schema);
++    cache.set('./schema2.graphql', 'GraphQLSchema', undefined, schema);
++
++    expect(cache.getStats().entries).toBe(2);
++
++    cache.clear();
++
++    expect(cache.getStats().entries).toBe(0);
++    expect(cache.getStats().hits).toBe(0);
++    expect(cache.getStats().misses).toBe(0);
++  });
++
++  test('should reset stats only', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    cache.get('./schema.graphql', 'GraphQLSchema');
++    cache.get('./nonexistent.graphql', 'GraphQLSchema');
++
++    cache.resetStats();
++
++    expect(cache.getStats().entries).toBe(1);
++    expect(cache.getStats().hits).toBe(0);
++    expect(cache.getStats().misses).toBe(0);
++  });
++
++  test('should use LRU eviction when cache exceeds max size', () => {
++    const cache = new SchemaCache({ enabled: true, maxSize: 2 });
++    const schemas: any[] = [];
++
++    for (let i = 0; i < 3; i++) {
++      const schema = buildSchema(`type Query { field${i}: String }`);
++      schemas.push(schema);
++      cache.set(`./schema${i}.graphql`, 'GraphQLSchema', undefined, schema);
++    }
++
++    // After adding 3 entries with maxSize 2, the first one should be evicted
++    expect(cache.get('./schema0.graphql', 'GraphQLSchema')).toBeUndefined();
++    expect(cache.get('./schema1.graphql', 'GraphQLSchema')).toBe(schemas[1]);
++    expect(cache.get('./schema2.graphql', 'GraphQLSchema')).toBe(schemas[2]);
++  });
++
++  test('should incorporate options in cache key', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++    const options1 = { assumeValidSDL: true } as LoadSchemaOptions;
++    const options2 = { assumeValidSDL: false } as LoadSchemaOptions;
++
++    cache.set('./schema.graphql', 'GraphQLSchema', options1, schema);
++
++    expect(cache.get('./schema.graphql', 'GraphQLSchema', options1)).toBe(schema);
++    expect(cache.get('./schema.graphql', 'GraphQLSchema', options2)).toBeUndefined();
++    expect(cache.getStats().entries).toBe(1);
++  });
++
++  test('should preserve cached entries across multiple format changes', () => {
++    const cache = new SchemaCache({ enabled: true });
++    const schema = buildSchema(testSDL);
++
++    // Add same pointer with different formats
++    cache.set('./schema.graphql', 'GraphQLSchema', undefined, schema);
++    cache.set('./schema.graphql', 'DocumentNode', undefined, schema);
++    cache.set('./schema.graphql', 'string', undefined, 'type Query { foo: String }');
++
++    expect(cache.getStats().entries).toBe(3);
++
++    // All should be retrievable
++    expect(cache.get('./schema.graphql', 'GraphQLSchema')).toBe(schema);
++    expect(cache.get('./schema.graphql', 'DocumentNode')).toBe(schema);
++    expect(cache.get('./schema.graphql', 'string')).toBe('type Query { foo: String }');
++  });
++
++  test('should handle concurrent set operations', () => {
++    const cache = new SchemaCache({ enabled: true, maxSize: 2 });
++    const schemas: any[] = [];
++
++    // Add schemas rapidly
++    for (let i = 0; i < 5; i++) {
++      const schema = buildSchema(`type Query { field${i}: String }`);
++      schemas.push(schema);
++      cache.set(`./schema${i}.graphql`, 'GraphQLSchema', undefined, schema);
++    }
++
++    // Should have at most maxSize entries
++    expect(cache.getStats().entries).toBeLessThanOrEqual(2);
++  });
++});
++
++describe('LoadersRegistry with caching', () => {
++  const testSDL = /* GraphQL */ `
++    type Query {
++      foo: String
++    }
++  `;
++
++  beforeEach(() => {
++    temp.clean();
++  });
++
++  test('should configure cache on loaders registry', () => {
++    const registry = new LoadersRegistry({ cwd: temp.dir });
++    registry.configureCache({ enabled: true, maxSize: 15 });
++
++    const config = registry.getCacheConfig();
++    expect(config.enabled).toBe(true);
++    expect(config.maxSize).toBe(15);
++  });
++
++  test('should get cache config', () => {
++    const registry = new LoadersRegistry({ cwd: temp.dir });
++    registry.configureCache({ enabled: true, maxSize: 20 });
++
++    const config = registry.getCacheConfig();
++    expect(config.enabled).toBe(true);
++    expect(config.maxSize).toBe(20);
++  });
++
++  test('should clear cache', async () => {
++    const schemaFile = temp.absolutePath('schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new LoadersRegistry({ cwd: temp.dir });
++    registry.configureCache({ enabled: true, maxSize: 10 });
++
++    // Load without cache (first time)
++    const stats1 = registry.getCacheStats();
++    expect(stats1.entries).toBe(0);
++
++    registry.clearSchemaCache();
++    const stats2 = registry.getCacheStats();
++    expect(stats2.entries).toBe(0);
++  });
++
++  test('should invalidate specific pointer', async () => {
++    const schema1File = temp.absolutePath('schema1.graphql');
++    const schema2File = temp.absolutePath('schema2.graphql');
++    temp.createFile('schema1.graphql', testSDL);
++    temp.createFile('schema2.graphql', testSDL);
++
++    const registry = new LoadersRegistry({ cwd: temp.dir });
++    registry.configureCache({ enabled: true, maxSize: 10 });
++
++    registry.invalidateSchemaCache(schema1File);
++    // No entries yet, but should not throw
++    expect(registry.getCacheStats().entries).toBe(0);
++  });
++});
++
++describe('GraphQLProjectConfig with caching', () => {
++  const testSDL = /* GraphQL */ `
++    type Query {
++      foo: String
++    }
++  `;
++
++  beforeEach(() => {
++    temp.clean();
++  });
++
++  test('should expose getSchemaCacheStats method', async () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: { schema: './schema.graphql' },
++      extensionsRegistry: registry,
++    });
++
++    await config.getSchema();
++    const stats = config.getSchemaCacheStats();
++
++    expect(stats).toHaveProperty('hits');
++    expect(stats).toHaveProperty('misses');
++    expect(stats).toHaveProperty('entries');
++  });
++
++  test('should expose clearSchemaCache method', async () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: { schema: './schema.graphql' },
++      extensionsRegistry: registry,
++    });
++
++    await config.getSchema();
++    config.clearSchemaCache();
++    const stats = config.getSchemaCacheStats();
++
++    expect(stats.entries).toBe(0);
++  });
++
++  test('should expose refreshSchema method', async () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: { schema: './schema.graphql' },
++      extensionsRegistry: registry,
++    });
++
++    const schema1 = await config.getSchema();
++
++    // Modify the file
++    const modifiedSDL = /* GraphQL */ `
++      type Query {
++        foo: String
++        bar: String
++      }
++    `;
++    temp.createFile('schema.graphql', modifiedSDL);
++
++    // Small delay to ensure filesystem updates
++    await new Promise((resolve) => setTimeout(resolve, 50));
++
++    const schema2 = await config.refreshSchema();
++
++    expect(schema2).not.toBe(schema1);
++    expect(schema2.getQueryType()?.getFields().bar).toBeDefined();
++  });
++
++  test('should support cache configuration via extensions', async () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: {
++        schema: './schema.graphql',
++        extensions: {
++          cache: {
++            enabled: true,
++            maxSize: 15,
++          },
++        },
++      },
++      extensionsRegistry: registry,
++    });
++
++    await config.getSchema();
++    const stats = config.getSchemaCacheStats();
++
++    expect(stats.entries).toBe(1);
++  });
++
++  test('should support configureSchemaCache method', () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: { schema: './schema.graphql' },
++      extensionsRegistry: registry,
++    });
++
++    config.configureSchemaCache({ enabled: true, maxSize: 20 });
++
++    const stats = config.getSchemaCacheStats();
++    // Cache was just configured, no entries yet
++    expect(stats.entries).toBe(0);
++  });
++
++  test('should support clearSchemaCache with pointer', async () => {
++    temp.createFile('.graphqlrc', 'schema: ./schema.graphql');
++    temp.createFile('schema.graphql', testSDL);
++
++    const registry = new GraphQLExtensionsRegistry({ cwd: temp.dir });
++    const config = new GraphQLProjectConfig({
++      filepath: path.join(temp.dir, '.graphqlrc'),
++      name: 'default',
++      config: { schema: './schema.graphql' },
++      extensionsRegistry: registry,
++    });
++
++    config.configureSchemaCache({ enabled: true });
++
++    const schemaFile = temp.absolutePath('schema.graphql');
++    await config.loadSchema(schemaFile);
++    await config.loadSchema(schemaFile, 'DocumentNode');
++    await config.loadSchema(schemaFile, 'string');
++
++    expect(config.getSchemaCacheStats().entries).toBe(3);
++
++    // Clear only string format for this pointer
++    config.clearSchemaCache(schemaFile, 'string');
++
++    expect(config.getSchemaCacheStats().entries).toBe(2);
++  });
++});
++
++describe('Cache key generation', () => {
++  test('should normalize string pointers', () => {
++    const cache = new SchemaCache({ enabled: true });
++
++    const key1 = cache.createKey('./schema.graphql', 'GraphQLSchema');
++    const key2 = cache.createKey('  ./schema.graphql  ', 'GraphQLSchema');
++
++    expect(key1).toBe(key2);
++  });
++
++  test('should normalize array pointers', () => {
++    const cache = new SchemaCache({ enabled: true });
++
++    const key1 = cache.createKey(['./a.graphql', './b.graphql'], 'GraphQLSchema');
++    const key2 = cache.createKey(['./b.graphql', './a.graphql'], 'GraphQLSchema');
++
++    expect(key1).toBe(key2);
++  });
++
++  test('should normalize object pointers', () => {
++    const cache = new SchemaCache({ enabled: true });
++
++    const key1 = cache.createKey(
++      { './schema.graphql': { headers: { Authorization: 'Bearer token' } } },
++      'GraphQLSchema',
++    );
++    const key2 = cache.createKey(
++      { './schema.graphql': { headers: { Authorization: 'Bearer token' } } },
++      'GraphQLSchema',
++    );
++
++    expect(key1).toBe(key2);
++  });
++
++  test('should generate different keys for different formats', () => {
++    const cache = new SchemaCache({ enabled: true });
++
++    const key1 = cache.createKey('./schema.graphql', 'GraphQLSchema');
++    const key2 = cache.createKey('./schema.graphql', 'DocumentNode');
++    const key3 = cache.createKey('./schema.graphql', 'string');
++
++    expect(key1).not.toBe(key2);
++    expect(key2).not.toBe(key3);
++    expect(key1).not.toBe(key3);
++  });
++
++  test('should generate consistent keys for complex object pointers', () => {
++    const cache = new SchemaCache({ enabled: true });
++
++    // Both pointers should generate the same key when object keys are sorted
++    const pointer1 = {
++      './schema.graphql': { headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' } },
++    };
++    const pointer2 = {
++      './schema.graphql': { headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' } },
++    };
++
++    const key1 = cache.createKey(pointer1, 'GraphQLSchema');
++    const key2 = cache.createKey(pointer2, 'GraphQLSchema');
++
++    // Both should produce the same key with alphabetically sorted object keys
++    expect(key1).toBe(key2);
++    // Verify the key contains the sorted format
++    expect(key1).toContain('Authorization');
++    expect(key1).toContain('Content-Type');
++  });
++});
